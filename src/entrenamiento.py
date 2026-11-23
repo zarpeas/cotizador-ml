@@ -1,12 +1,14 @@
 """
-entrenamiento.py 
+entrenamiento.py — Entrenamiento con GroupKFold (sin leakage).
+Cambios v4:
+
 """
 from pathlib import Path
 import joblib, pandas as pd, numpy as np
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
-from sklearn.model_selection import RepeatedKFold
+from sklearn.model_selection import GroupKFold
 from sklearn.ensemble import RandomForestRegressor, HistGradientBoostingRegressor
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error, r2_score
@@ -50,14 +52,15 @@ def modelos():
     }
 
 
-def cv_predict(X, y_log, kg_total, modelo, num_cols, kf):
-    """Predice log(costo_kg) OOF y reconstruye costo total."""
-    ylog = np.zeros(len(y_log))
-    for tr, te in kf.split(X):
-        p = pipe(modelo, num_cols); p.fit(X.iloc[tr], y_log[tr])
-        yp = p.predict(X.iloc[te])
-        lo, hi = np.percentile(y_log[tr], [2, 98])
-        ylog[te] = np.clip(yp, lo, hi)
+def cv_predict(X, y_log, kg_total, grupos, modelo, num_cols, kf):
+    suma_pred   = np.zeros(len(y_log))
+    conteo_pred = np.zeros(len(y_log))
+    for tr, te in kf.split(X, groups=grupos):
+        p = pipe(modelo, num_cols)
+        p.fit(X.iloc[tr], y_log[tr])
+        suma_pred[te] += p.predict(X.iloc[te])
+        conteo_pred[te] += 1
+    ylog = suma_pred / np.maximum(conteo_pred, 1)
     return np.expm1(ylog) * kg_total
 
 
@@ -69,19 +72,29 @@ def entrenar():
     X = df.drop(columns=DROP)
     num_cols = [c for c in X.columns if c not in CATEGORICAS]
 
-    y_log     = df["costo_kg_log"].values
-    kg_total  = df["kg_total"].values
-    y_real    = np.expm1(y_log) * kg_total
+    y_log    = df["costo_kg_log"].values
+    kg_total = df["kg_total"].values
+    y_real   = np.expm1(y_log) * kg_total
 
-    kf = RepeatedKFold(n_splits=5, n_repeats=3, random_state=42)
+   
+    grupos = (
+        df["familia"].astype(str) + "|" +
+        df["n_puertas"].astype(str) + "|" +
+        df["n_cuerpos_txt"].astype(str) + "|" +
+        df["bandejas"].astype(str) + "|" +
+        df["divisiones"].astype(str)
+    ).values
+
+    kf = GroupKFold(n_splits=5)
     resultados = []
 
-    print("="*72)
-    print("TARGET: log(costo/kg_total) → reconstruido × kg_total")
-    print("="*72)
+    print("=" * 72)
+    print("TARGET: log(costo/kg_total) → × kg_total")
+    print("CV: GroupKFold (agrupado por huella de producto)")
+    print("=" * 72)
     for nombre, m in modelos().items():
         try:
-            yp = cv_predict(X, y_log, kg_total, m, num_cols, kf)
+            yp = cv_predict(X, y_log, kg_total, grupos, m, num_cols, kf)
             errs = np.abs((y_real - yp) / y_real) * 100
             r = dict(
                 nombre=nombre, modelo=m, yp=yp,
@@ -97,8 +110,11 @@ def entrenar():
         except Exception as e:
             print(f"  [{nombre}] ERROR: {e}")
 
-    # Ensemble ponderado
-    pesos = np.array([1.0 / (r["mape"]**2) for r in resultados]); pesos /= pesos.sum()
+    if not resultados:
+        raise RuntimeError("Ningún modelo entrenó correctamente.")
+
+    pesos = np.array([1.0 / (r["mape"] ** 2) for r in resultados])
+    pesos /= pesos.sum()
     yp_ens = np.zeros(len(y_real))
     for r, w in zip(resultados, pesos):
         yp_ens += w * r["yp"]
@@ -118,7 +134,7 @@ def entrenar():
     print(f"\n[✓] GANADOR: {mejor['nombre']}")
     print(f"    MAPE {mejor['mape']:.2f}% | Mediana {mejor['mediana']:.2f}% "
           f"| R² {mejor['r2']:.3f}")
-    print("="*72)
+    print("=" * 72)
 
     tmp = X.copy()
     tmp["real"], tmp["pred"] = y_real, mejor["yp"]
@@ -128,9 +144,8 @@ def entrenar():
         print(f"  idx={idx:3d}  kg={row.kg_total:7.1f}  "
               f"real=${row.real:>9,.0f}  pred=${row.pred:>9,.0f}  err={row.err:5.1f}%")
 
-    
     y_log_full = df["costo_kg_log"].values
-    clip_lo, clip_hi = np.percentile(y_log_full, [2, 98])
+    clip_lo, clip_hi = np.percentile(y_log_full, [0.5, 99.5])
 
     if mejor["modelo"] is None:
         pipes = []
