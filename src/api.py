@@ -1,17 +1,20 @@
 """
 api.py — API FastAPI del cotizador ML.
 
+Expone el modelo de costo de fabricacion. El kg puede venir del backend
+(kg_total), estimarse con el modelo de peso o con la formula geometrica.
+GET /health es la fuente de verdad de metricas y features.
 """
 from pathlib import Path
 import sys
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, AliasChoices
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from predecir import predecir, ARTEFACTO  # noqa: E402
+from predecir import predecir, ARTEFACTO, ARTEFACTO_PESO, USAR_MODELO_PESO  # noqa: E402
 
 
 app = FastAPI(title="Cotizador ML API v3", version="3.0.0")
@@ -28,7 +31,13 @@ ESPESORES_VALIDOS = {0.6, 0.63, 0.65, 0.67, 0.68, 0.7, 0.8,
 
 
 class Mueble(BaseModel):
-   
+    """Contrato de entrada del modelo.
+
+    `n_cuerpos` y `divisiones` no se piden: los cuerpos se deducen de
+    `producto_txt` (igual que en `limpieza.py`) y las divisiones caen en su
+    default, que medido con GroupKFold cuesta 0.03 puntos de MAPE.
+    """
+
     familia:         str
     alto:            float = Field(..., gt=0, le=400)
     ancho:           float = Field(..., gt=0, le=400)
@@ -40,24 +49,33 @@ class Mueble(BaseModel):
     base:            str = "Zócalo"
     tipo_puerta:     str = "Puerta lisa"
 
-    n_puertas:       int = Field(0, ge=0, le=100)
-    n_cuerpos:       int = Field(1, ge=1, le=20)
-    n_casilleros:    int = Field(0, ge=0, le=200)
+    # `numero_puertas` son las puertas POR CUERPO: el total sale de
+    # numero_puertas x cuerpos, y los cuerpos vienen del producto_txt. Los
+    # nombres viejos se aceptan como alias para no romper al backend actual.
+    numero_puertas: int = Field(0, ge=0, le=100,
+                                validation_alias=AliasChoices(
+                                    "numero_puertas", "n_puertas"))
+    numero_puertas_casilleros: int = Field(0, ge=0, le=200,
+                                           validation_alias=AliasChoices(
+                                               "numero_puertas_casilleros",
+                                               "n_casilleros"))
     bandejas:        int = Field(0, ge=0, le=50)
-    divisiones:      int = Field(1, ge=0, le=20)
-    techo_inclinado: int = Field(0, ge=0, le=1)
+    # El historico trae 0, 1, 2 y 3 (52 filas con 2, una con 3): limitarlo a 1
+    # rechazaba 63 de 173 piezas reales con un 422.
+    techo_inclinado: int = Field(0, ge=0, le=10)
 
     producto_txt:    str = ""
-    n_componentes:   float = 10.0
     cantidad:        int = Field(1, ge=1)
     color:           str = "Gris Eco"
 
 
 class Prediccion(BaseModel):
+    cantidad:                   int
     costo_fabricacion_unitario: float
     costo_kg_predicho:          float
     kg_total_usado:             float
     kg_total_fuente:            str
+    costo_fuente:               str
     mape_esperado_pct:          float
     mape_mediana_pct:           float
     modelo:                     str
@@ -73,17 +91,24 @@ def favicon():
 @app.get("/v1/models")
 def listar_modelos():
     """Devuelve la info del modelo para que el frontend no de 404."""
-    return {
-        "models": [
-            {
-                "id":       ARTEFACTO["nombre"],
-                "target":   ARTEFACTO["target"],
-                "mape":     round(ARTEFACTO["mape_global"], 2),
-                "r2":       round(ARTEFACTO.get("r2", 0), 4),
-                "features": ARTEFACTO["features"],
-            }
-        ]
-    }
+    modelos = [
+        {
+            "id":       ARTEFACTO["nombre"],
+            "target":   ARTEFACTO["target"],
+            "mape":     round(ARTEFACTO["mape_global"], 2),
+            "r2":       round(ARTEFACTO.get("r2", 0), 4),
+            "features": ARTEFACTO["features"],
+        }
+    ]
+    if ARTEFACTO_PESO is not None:
+        modelos.append({
+            "id":       ARTEFACTO_PESO["nombre"],
+            "target":   ARTEFACTO_PESO["target"],
+            "mape":     round(ARTEFACTO_PESO["mape_global"], 2),
+            "r2":       round(ARTEFACTO_PESO["r2"], 4),
+            "features": ARTEFACTO_PESO["features"],
+        })
+    return {"models": modelos}
 
 
 @app.get("/health")
@@ -99,7 +124,18 @@ def health():
         "mape_trimmed_90":  round(ARTEFACTO.get("mape_trimmed_90", 0), 2),
         "r2":               round(ARTEFACTO.get("r2", 0), 4),
         "objetivo_cumplido": ARTEFACTO.get("objetivo_cumplido", False),
+        # MAPE tal como lo vive la API cuando el backend NO manda kg. Se
+        # reportan las dos fuentes de kg porque dan numeros distintos.
+        "mape_servicio_kg_modelo":  ARTEFACTO.get("mape_servicio_kg_modelo"),
+        "mape_servicio_kg_estimado": ARTEFACTO.get("mape_servicio_kg_estimado"),
         "features":         ARTEFACTO["features"],
+        "modelo_peso":      ARTEFACTO_PESO["nombre"] if ARTEFACTO_PESO else None,
+        "mape_peso":        round(ARTEFACTO_PESO["mape_global"], 2) if ARTEFACTO_PESO else None,
+        "mape_peso_geometrica": (round(ARTEFACTO_PESO["mape_geometrica"], 2)
+                                 if ARTEFACTO_PESO else None),
+        "kg_por_defecto":   "modelo" if USAR_MODELO_PESO else "geometrica",
+        # Piezas ya fabricadas que el servicio recuerda sin pasar por el modelo.
+        "catalogo_piezas":  ARTEFACTO.get("catalogo_piezas"),
     }
 
 
@@ -140,9 +176,9 @@ if __name__ == "__main__":
               base="Patas", techo_inclinado=0, n_puertas=15,
               tipo_puerta="Puerta lisa", bandejas=2, divisiones=1,
               producto_txt="Lockers 5 cuerpos 15 puertas")),
-        ("Locker SIN kg (estimado)", 36755,
+        ("Locker SIN kg, pieza nueva (modelo)", 36755,
          dict(familia="Locker", alto=176, ancho=40, fondo=60,
-              espesor=0.6, cerradura="Cerradura estándar",
+              espesor=0.7, cerradura="Cerradura estándar",
               base="Patas", techo_inclinado=0, n_puertas=2,
               tipo_puerta="Puerta lisa", bandejas=2, divisiones=1,
               producto_txt="Locker 1 cuerpo 2 puertas")),
@@ -157,9 +193,39 @@ if __name__ == "__main__":
             print(f"{nombre}")
             print(f"  → pred ${p['costo_fabricacion_unitario']:,.0f}  "
                   f"(real ${real:,})  err {err:.1f}%  "
-                  f"[kg={p['kg_total_usado']} ({p['kg_total_fuente']})]")
+                  f"[kg={p['kg_total_usado']} ({p['kg_total_fuente']}), "
+                  f"costo={p['costo_fuente']}]")
         except Exception as e:
             print(f"{nombre}: ERROR {e}")
 
     if errs:
         print(f"\nMAPE muestra: {sum(errs)/len(errs):.2f}%")
+
+    if ARTEFACTO_PESO is not None:
+        sin_kg = pruebas[3][2]
+        for etiqueta, extra in (("modelo de peso (default)", {}),
+                                ("formula geometrica",
+                                 {"usar_modelo_peso": False})):
+            p = predecir({**sin_kg, **extra})
+            print(f"\n[compara] {etiqueta:24s} kg={p['kg_total_usado']:7.2f}  "
+                  f"costo ${p['costo_fabricacion_unitario']:,.0f}")
+
+    # [CHECK] capa de memoria: la pieza exacta del historico devuelve el costo
+    # real sin pasar por el modelo; una variante nueva cae al modelo.
+    historica = dict(familia="Locker", alto=176, ancho=40, fondo=60,
+                     espesor=0.6, cerradura="Cerradura estándar", base="Patas",
+                     techo_inclinado=0, n_puertas=2, tipo_puerta="Puerta lisa",
+                     bandejas=2, divisiones=1,
+                     producto_txt="Locker 1 cuerpo 2 puertas")
+    nueva = {**historica, "espesor": 0.7}
+    ph, pn = predecir(historica), predecir(nueva)
+    print(f"\n[CHECK] catalogo ({ARTEFACTO.get('catalogo_piezas', 0)} piezas)")
+    print(f"  pieza del historico:   ${ph['costo_fabricacion_unitario']:>9,.0f}  "
+          f"fuente={ph['costo_fuente']}")
+    print(f"  pieza nueva (esp 0.7): ${pn['costo_fabricacion_unitario']:>9,.0f}  "
+          f"fuente={pn['costo_fuente']}")
+    ok_cat = (ph["costo_fuente"] == "historico"
+              and abs(ph["costo_fabricacion_unitario"] - 36755) < 1
+              and pn["costo_fuente"] == "modelo")
+    print(f"[CHECK] catalogo con respaldo al modelo  "
+          f"{'✓ OK' if ok_cat else '✗ FALLA'}")

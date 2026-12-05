@@ -64,6 +64,72 @@ def cv_predict(X, y_log, kg_total, grupos, modelo, num_cols, kf):
     return np.expm1(ylog) * kg_total
 
 
+def cv_servicio(X, y_log, kg_servido, grupos, modelo, num_cols, kf):
+    """MAPE tal como lo ve la API: el modelo se entrena con el kg real de la
+    planilla, pero en produccion el kg no viene y se estima. Las features
+    kg_total / log_kg_total / ratio_kg_vol tienen que reflejar el kg servido,
+    no el real, o se mide un escenario que nunca ocurre.
+    """
+    suma_pred   = np.zeros(len(y_log))
+    conteo_pred = np.zeros(len(y_log))
+    for tr, te in kf.split(X, groups=grupos):
+        Xte = X.iloc[te].copy()
+        Xte["kg_total"]     = kg_servido[te]
+        Xte["log_kg_total"] = np.log1p(kg_servido[te])
+        Xte["ratio_kg_vol"] = kg_servido[te] / np.maximum(
+            Xte["volumen_l"].values, 1e-9)
+        p = pipe(modelo, num_cols)
+        p.fit(X.iloc[tr], y_log[tr])
+        suma_pred[te] += np.expm1(p.predict(Xte)) * kg_servido[te]
+        conteo_pred[te] += 1
+    return suma_pred / np.maximum(conteo_pred, 1)
+
+
+def _kg_geometrico_del_dataset(df):
+    """kg de la formula para cada fila, sin cargar artefactos de entrenamiento."""
+    from predecir import estimar_kg_total
+
+    return np.array([
+        estimar_kg_total(r.alto, r.ancho, r.fondo, r.espesor, r.bandejas,
+                         r.n_puertas_total, r.divisiones, r.techo_inclinado,
+                         max(int(r.n_cuerpos_txt), 1), r.n_casilleros)
+        for r in df.itertuples()])
+
+
+def _catalogo(df):
+    """Huella exacta -> costo y kg historicos.
+
+    Es la capa de memoria del servicio: una pieza que ya se fabrico no se
+    estima, se recuerda. Se construye desde el mismo CSV que entrena el modelo,
+    asi que no puede desincronizarse.
+    """
+    from predecir import clave_catalogo
+
+    acum = {}
+    for r in df.itertuples():
+        k = clave_catalogo(
+            r.familia, r.cerradura, r.base, r.tipo_puerta,
+            r.alto, r.ancho, r.fondo, r.espesor,
+            max(int(r.n_cuerpos_txt), 1), r.n_puertas_total, r.n_casilleros,
+            r.bandejas, r.divisiones, r.techo_inclinado,
+            r.tiene_ruedas, r.tiene_ventilacion, r.tiene_malla_txt,
+            r.sin_puerta_txt,
+        )
+        costo = float(r.costo_kg * r.kg_total)
+        acum.setdefault(k, []).append((costo, float(r.kg_total)))
+
+    catalogo, choques = {}, 0
+    for k, vals in acum.items():
+        costos = [c for c, _ in vals]
+        if len(vals) > 1 and max(costos) - min(costos) > 1.0:
+            choques += 1
+        catalogo[k] = {
+            "costo": float(np.mean(costos)),
+            "kg":    float(np.mean([g for _, g in vals])),
+        }
+    return catalogo, choques
+
+
 def entrenar():
     df = pd.read_csv(DATA)
     print(f"[INFO] Dataset: {len(df)} filas\n")
@@ -136,6 +202,39 @@ def entrenar():
           f"| R² {mejor['r2']:.3f}")
     print("=" * 72)
 
+    # MAPE honesto de produccion: cuando la API no recibe kg, lo estima. Ese
+    # error se propaga al costo y es el numero que hay que reportar, no el de
+    # la CV con kg real. Se miden las dos fuentes posibles de kg, porque el
+    # default (modelo) y el fallback (formula) dan numeros distintos.
+    mape_servicio = None
+    mape_servicio_modelo = None
+    if mejor["modelo"] is not None:
+        kg_geo = _kg_geometrico_del_dataset(df)
+        yp_serv = cv_servicio(X, y_log, kg_geo, grupos, mejor["modelo"],
+                              num_cols, kf)
+        mape_servicio = float(
+            np.abs((y_real - yp_serv) / y_real).mean() * 100)
+        print(f"\n[servicio] kg geometria (fallback): MAPE {mape_servicio:.2f}%  "
+              f"({mape_servicio - mejor['mape']:+.2f} vs con kg real)")
+
+        try:
+            from entrenamiento_peso import cv_kg, kg_geometrico
+            import entrenamiento_peso as EP
+            Xp = df.drop(columns=EP.DERIVADAS_DEL_KG + EP.TARGETS_COSTO)
+            num_p = [c for c in Xp.columns if c not in CATEGORICAS]
+            kg_real = df["kg_total"].values
+            y_res = np.log(kg_real / kg_geometrico(df))
+            kg_peso = cv_kg(Xp, y_res, kg_geo, kg_real, grupos, num_p, kf)
+            yp_serv2 = cv_servicio(X, y_log, kg_peso, grupos, mejor["modelo"],
+                                   num_cols, kf)
+            mape_servicio_modelo = float(
+                np.abs((y_real - yp_serv2) / y_real).mean() * 100)
+            print(f"[servicio] kg del modelo (default):  MAPE "
+                  f"{mape_servicio_modelo:.2f}%  "
+                  f"({mape_servicio_modelo - mejor['mape']:+.2f} vs con kg real)")
+        except Exception as e:      # noqa: BLE001 - el modelo de peso es opcional
+            print(f"[!] no se pudo medir el MAPE con el modelo de peso: {e}")
+
     tmp = X.copy()
     tmp["real"], tmp["pred"] = y_real, mejor["yp"]
     tmp["err"] = np.abs((tmp.real - tmp.pred) / tmp.real) * 100
@@ -159,6 +258,10 @@ def entrenar():
 
     objetivo = mejor["mape"] <= 15 and mejor["mediana"] <= 15
 
+    catalogo, choques = _catalogo(df)
+    print(f"\n[catalogo] {len(catalogo)} piezas unicas de {len(df)} filas"
+          f"  (choques con costos distintos: {choques})")
+
     joblib.dump({
         "model": artefacto,
         "nombre": mejor["nombre"],
@@ -170,6 +273,10 @@ def entrenar():
         "mape_mediana": mejor["mediana"],
         "mape_trimmed_90": mejor["trim90"],
         "r2": mejor["r2"],
+        "mape_servicio_kg_estimado": mape_servicio,
+        "mape_servicio_kg_modelo": mape_servicio_modelo,
+        "catalogo": catalogo,
+        "catalogo_piezas": len(catalogo),
         "objetivo_cumplido": bool(objetivo),
         "features": list(X.columns),
         "categoricas": CATEGORICAS,
@@ -181,3 +288,13 @@ def entrenar():
 
 if __name__ == "__main__":
     entrenar()
+
+    # El modelo de peso se entrena despues y aparte: depende de
+    # estimar_kg_total (la formula es su ancla) y predecir.py carga los dos
+    # artefactos al importarse. Un solo comando regenera ambos.
+    from entrenamiento_peso import entrenar as entrenar_peso
+
+    print("\n" + "=" * 72)
+    print("MODELO DE PESO (kg_total)")
+    print("=" * 72)
+    entrenar_peso()
